@@ -1,5 +1,6 @@
 import '../../../../core/services/r2_storage.dart';
 import 'package:re_v/core/utils/error_mapper.dart';
+import 'dart:async';
 import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +12,7 @@ import 'package:re_v/l10n/app_localizations.dart';
 import 'package:re_v/core/format/rupiah.dart';
 import '../../../../core/utils/guest_session.dart';
 import '../../../../core/utils/image_compressor.dart';
+import '../data/estimator_draft_store.dart';
 import '../providers/panel_selection_provider.dart';
 import '../providers/customer_intake_provider.dart';
 import 'widgets/interactive_car_diagram.dart';
@@ -66,6 +68,10 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
   Map<String, dynamic>? _structuredData;
   String? _estimationId;
   int? _engineId;
+  // Proof that this estimate was made under a guest session. Login replaces
+  // that session, so without it the saved estimation can no longer be claimed
+  // by (or booked for) the real account.
+  String? _claimToken;
 
   @override
   void initState() {
@@ -86,6 +92,202 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
     
     _yearController = TextEditingController(text: intake.year);
     _licensePlateController = TextEditingController(text: intake.licensePlate);
+
+    _restoreDraft();
+  }
+
+  /// Rebuilds the wizard from the draft saved before the login redirect.
+  ///
+  /// Login at the Book step returns to /estimator (or reloads the page for
+  /// Google OAuth), which recreates this State. Everything the user worked on
+  /// lives here, so without this they saw an empty step 1 after signing in.
+  Future<void> _restoreDraft() async {
+    final draft = await EstimatorDraftStore.load();
+    if (draft == null || !mounted) return;
+
+    final panels = (draft['panels'] as List? ?? [])
+        .map((name) => CarPanel.values.where((p) => p.name == name))
+        .expand((matches) => matches);
+    ref.read(selectedPanelsProvider.notifier).setSelection(panels);
+
+    final structured = draft['structuredData'];
+    final photos = EstimatorDraftStore.photosFrom(draft);
+
+    // The intake provider is keyed by user id, and login changes it, so the
+    // vehicle/contact fields typed as a guest would otherwise come back empty.
+    final intakeDraft = draft['intake'];
+    if (intakeDraft is Map) {
+      final restored = CustomerIntakeState(
+        name: intakeDraft['name'] as String? ?? '',
+        brand: intakeDraft['brand'] as String? ?? '',
+        model: intakeDraft['model'] as String? ?? '',
+        year: intakeDraft['year'] as String? ?? '',
+        licensePlate: intakeDraft['licensePlate'] as String? ?? '',
+        location: intakeDraft['location'] as String? ?? '',
+      );
+      ref.read(customerIntakeProvider.notifier).applyDraft(restored);
+      _nameController.text = restored.name;
+      _yearController.text = restored.year;
+      _licensePlateController.text = restored.licensePlate;
+      _selectedMake = (_carDatabase.containsKey(restored.brand) || restored.brand.isEmpty)
+          ? (restored.brand.isEmpty ? null : restored.brand)
+          : 'Other';
+      _customMakeController.text = _selectedMake == 'Other' ? restored.brand : '';
+      if (_selectedMake != null && _selectedMake != 'Other' && _carDatabase[_selectedMake]!.contains(restored.model)) {
+        _selectedModel = restored.model;
+      } else if (restored.model.isNotEmpty) {
+        _selectedModel = 'Other';
+      }
+      _customModelController.text = _selectedModel == 'Other' ? restored.model : '';
+    }
+
+    // The phone is never part of a draft (PII), so after login it has to come
+    // back from the account profile instead. Without this the contact step the
+    // user already filled would look empty on return.
+    final user = Supabase.instance.client.auth.currentUser;
+    if (user != null && !user.isAnonymous && _phoneController.text.isEmpty) {
+      try {
+        final profile = await Supabase.instance.client
+            .from('profiles')
+            .select('phone, full_name')
+            .eq('id', user.id)
+            .maybeSingle();
+        if (profile != null) {
+          final phone = profile['phone'] as String? ?? '';
+          if (phone.isNotEmpty) _phoneController.text = phone;
+          ref.read(customerIntakeProvider.notifier).updatePhone(phone);
+          if (_nameController.text.isEmpty) {
+            final fullName = profile['full_name'] as String? ?? '';
+            _nameController.text = fullName;
+            ref.read(customerIntakeProvider.notifier).updateName(fullName);
+          }
+        }
+      } catch (e) {
+        debugPrint('[Estimator] profile prefill failed: $e');
+      }
+    }
+
+    if (!mounted) return;
+    setState(() {
+      _currentStep = (draft['step'] as num?)?.toInt().clamp(0, 3) ?? 0;
+      _selectedImages
+        ..clear()
+        ..addAll(photos);
+      _aiResult = draft['aiResult'] as String?;
+      _structuredData = structured is Map<String, dynamic> ? structured : null;
+      _estimationId = draft['estimationId'] as String?;
+      _engineId = (draft['engineId'] as num?)?.toInt();
+      _claimToken = draft['claimToken'] as String?;
+      _consentGiven = draft['consentGiven'] == true;
+    });
+    if (_structuredData != null) {
+      final cost = _structuredData!['financial_estimation']?['calculated_base_cost'] ?? 0;
+      ref.read(customerIntakeProvider.notifier).updateEstimatedCost((cost as num).toDouble());
+    }
+
+    await _claimGuestEstimation();
+  }
+
+  /// Hands the guest's saved estimation to the account that just signed in.
+  ///
+  /// The estimation row is owned by the anonymous session (see
+  /// vision-estimation), and login replaces that session. create_job_from_estimation
+  /// refuses a row owned by someone else, so without this the booking after
+  /// login fails with "Not your estimation" even though the estimator state was
+  /// restored correctly. claim_guest_estimations moves the row when the token
+  /// matches, and is only executable by an authenticated (non-guest) caller.
+  ///
+  /// Supabase drops the old session before the new one lands, so at the moment
+  /// this screen is rebuilt `currentUser` can still be null or the old guest.
+  /// One check would then skip the claim forever (nothing rebuilds the screen
+  /// again), so this waits for the signed-in event instead of sampling once.
+  Future<void> _claimGuestEstimation() async {
+    final estimationId = _estimationId;
+    final claimToken = _claimToken;
+    if (estimationId == null || claimToken == null) return;
+
+    final auth = Supabase.instance.client.auth;
+    var user = auth.currentUser;
+    if (user == null || user.isAnonymous) {
+      final signedIn = await _nextIdentifiedUser(auth);
+      if (signedIn == null) return; // still a guest: nothing to claim against
+      user = signedIn;
+    }
+
+    try {
+      await Supabase.instance.client.rpc('claim_guest_estimations', params: {
+        'p_estimation_ids': [estimationId],
+        'p_claim_token': claimToken,
+      });
+      // The row is now owned by the account; the token is spent (the RPC nulls
+      // it), so drop it from the draft too rather than retrying a dead claim.
+      _claimToken = null;
+      await _saveFields();
+    } catch (e) {
+      // Non-fatal: the restored summary stays usable, and booking reports the
+      // real problem through mapRawErrorToUserMessage if the claim never lands.
+      debugPrint('[Estimator] guest estimation claim failed: $e');
+    }
+  }
+
+  /// Resolves with the first non-anonymous user, or null if the session stays a
+  /// guest (bounded wait, so a guest who never logs in is not left hanging).
+  Future<User?> _nextIdentifiedUser(GoTrueClient auth) async {
+    final current = auth.currentUser;
+    if (current != null && !current.isAnonymous) return current;
+
+    final completer = Completer<User?>();
+    late final StreamSubscription<AuthState> sub;
+    Timer? timeout;
+    void finish(User? user) {
+      if (completer.isCompleted) return;
+      completer.complete(user);
+      sub.cancel();
+      timeout?.cancel();
+    }
+
+    sub = auth.onAuthStateChange.listen((data) {
+      final user = data.session?.user;
+      if (user != null && !user.isAnonymous) finish(user);
+    });
+    timeout = Timer(const Duration(seconds: 15), () => finish(null));
+    return completer.future;
+  }
+
+  /// Persists what cannot be reconstructed after a rebuild. The intake fields
+  /// are already stored by customerIntakeProvider, so only the estimator-local
+  /// state (photos, panels, engine output, step) is written here.
+  Future<void> _saveDraft() async {
+    await _saveFields();
+    await EstimatorDraftStore.savePhotos(_selectedImages);
+  }
+
+  /// The cheap half of [_saveDraft]: everything except the photo bytes, which
+  /// have to be re-compressed and are only written when they actually change.
+  Future<void> _saveFields() async {
+    final intake = ref.read(customerIntakeProvider);
+    await EstimatorDraftStore.merge({
+      'step': _currentStep,
+      'panels': ref.read(selectedPanelsProvider).map((p) => p.name).toList(),
+      'aiResult': _aiResult,
+      'structuredData': _structuredData,
+      'estimationId': _estimationId,
+      'engineId': _engineId,
+      'claimToken': _claimToken,
+      'consentGiven': _consentGiven,
+      // Keyed by user id in the intake provider, and login changes the user id
+      // (or reloads the page for OAuth), so it would not be found again. The
+      // phone is deliberately left out, as the intake provider already does:
+      // it is PII that is only meant to reach the job record.
+      'intake': {
+        'name': intake.name,
+        'brand': intake.brand,
+        'model': intake.model,
+        'year': intake.year,
+        'licensePlate': intake.licensePlate,
+        'location': intake.location,
+      },
+    });
   }
 
   @override
@@ -109,6 +311,7 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
     );
     if (image != null) {
       setState(() => _selectedImages.add(image));
+      await _saveDraft();
     }
   }
 
@@ -118,6 +321,7 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
       _aiResult = null;
       _structuredData = null;
     });
+    _saveDraft();
   }
 
   Future<void> _submitToVisionAi() async {
@@ -179,12 +383,17 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
         _aiResult = res.data['estimation'] ?? 'AI categorization complete.';
         _structuredData = res.data['structuredData'];
         _estimationId = res.data['estimationId']?.toString();
+        _claimToken = res.data['claimToken']?.toString();
         _engineId = res.data['engineId'] != null ? (res.data['engineId'] as num).toInt() : null;
         if (_structuredData != null) {
           final cost = _structuredData!['financial_estimation']?['calculated_base_cost'] ?? 0;
           ref.read(customerIntakeProvider.notifier).updateEstimatedCost((cost as num).toDouble());
         }
       });
+      // From here the result (and the photos it was computed from) is the
+      // expensive part of the wizard: persist it before anything can navigate
+      // away, so a login at Book brings the user back to this exact state.
+      await _saveDraft();
 
     } catch (e) {
       setState(() {
@@ -219,6 +428,7 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
           return;
         }
         setState(() => _currentStep += 1);
+        _saveFields();
       }
     } else if (_currentStep < 3) {
       // The contact step must be complete before review: the number is what the
@@ -230,6 +440,7 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
         return;
       }
       setState(() => _currentStep += 1);
+      _saveFields();
     } else {
       // Booking is where identity is genuinely required: this writes a job that
       // a workshop must be able to follow up on. A guest — or an anonymous
@@ -237,6 +448,11 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
       // which keeps the photo, panel and panel data they already entered.
       final user = Supabase.instance.client.auth.currentUser;
       if (user == null || user.isAnonymous) {
+        // Persist before leaving: the login route recreates this screen (and
+        // OAuth may reload the whole page), so this write is the only thing
+        // carrying the wizard across.
+        await _saveDraft();
+        if (!mounted) return;
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(context.l10n.estimatorLoginRequired)));
         context.push('/login?returnTo=/estimator');
         return;
@@ -329,6 +545,10 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
           'p_doc': 'estimation',
           'p_version': '1.0',
         });
+
+        // The job now holds everything the draft was protecting, so keeping it
+        // would only re-open a finished wizard (with stale photos) next visit.
+        await EstimatorDraftStore.clear();
 
         if (context.mounted) {
           Navigator.of(context).pop();
@@ -754,6 +974,7 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
                     selectedPanels: ref.watch(selectedPanelsProvider),
                     onToggle: (panel) {
                       ref.read(selectedPanelsProvider.notifier).togglePanel(panel);
+                      _saveFields();
                     },
                   ),
                 ),
@@ -770,6 +991,7 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
                       selected: isSelected,
                       onSelected: (_) {
                         ref.read(selectedPanelsProvider.notifier).togglePanel(panel);
+                        _saveFields();
                       },
                       selectedColor: AppColors.primaryContainer,
                       checkmarkColor: AppColors.onPrimaryContainer,
@@ -1545,7 +1767,10 @@ class _EstimatorScreenState extends ConsumerState<EstimatorScreen> {
               children: [
                 CheckboxListTile(
                   value: _consentGiven,
-                  onChanged: (v) => setState(() => _consentGiven = v ?? false),
+                  onChanged: (v) {
+                    setState(() => _consentGiven = v ?? false);
+                    _saveFields();
+                  },
                   title: RichText(
                     text: TextSpan(
                       style: TextStyle(fontSize: 12, color: Theme.of(ctx).colorScheme.onSurfaceVariant),

@@ -57,6 +57,10 @@ class SelectedPanelsNotifier extends StateNotifier<Set<CarPanel>> {
   }
 
   void clearSelection() => state = {};
+
+  /// Re-applies a draft's panel selection after the screen was rebuilt by the
+  /// login round trip. Toggle/clear alone cannot express "start from this set".
+  void setSelection(Iterable<CarPanel> panels) => state = panels.toSet();
 }
 
 final selectedPanelsProvider = StateNotifierProvider<SelectedPanelsNotifier, Set<CarPanel>>((ref) => SelectedPanelsNotifier());

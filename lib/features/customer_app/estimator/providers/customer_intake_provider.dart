@@ -86,16 +86,30 @@ class CustomerIntakeNotifier extends StateNotifier<CustomerIntakeState> {
 
   Timer? _debounce; // PERF-06 fix: debounce saves
 
+  /// Set once a draft has been applied over this state (the estimator restoring
+  /// its wizard after login). The initial [_loadState] is asynchronous and keyed
+  /// by user id, so without this it can land afterwards and wipe the restored
+  /// fields with the new account's (empty) saved intake.
+  bool _draftApplied = false;
+
   Future<void> _loadState() async {
     try {
       final prefs = await SharedPreferences.getInstance();
       // C-37/PRIV-03 fix: key by user_id so different users don't share intake
       final userId = Supabase.instance.client.auth.currentUser?.id ?? 'guest';
       final data = prefs.getString('customer_intake_$userId');
-      if (data != null) {
+      if (data != null && !_draftApplied) {
         state = CustomerIntakeState.fromJson(jsonDecode(data));
       }
     } catch (e) { debugPrint('[IntakeProvider] load error: $e'); }
+  }
+
+  /// Applies the estimator draft's intake fields, which outrank the per-user
+  /// stored copy because they are what the user actually typed before login.
+  /// The phone is intentionally not part of a draft (PII), so it is kept as-is.
+  void applyDraft(CustomerIntakeState draft) {
+    _draftApplied = true;
+    _updateAndSave(draft.copyWith(phone: state.phone));
   }
 
   void _saveState(CustomerIntakeState newState) {

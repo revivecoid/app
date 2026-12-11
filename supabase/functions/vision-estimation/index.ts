@@ -667,12 +667,60 @@ CRITICAL: The field name MUST be "panel_name" (not "panel", not "name"). The sev
         });
     }
 
+    // B-11: persist the estimation server-side so the client only has to hold
+    // its id. Without this row `create_job_from_estimation` can never run (it
+    // requires an estimation with status 'success' and a non-zero total), so
+    // booking silently fell back to a client-written repair_jobs insert that
+    // trusted the browser for the price.
+    //
+    // The estimate is public, so a guest owns it too: user_id is the caller's
+    // own (anonymous) id, and claim_guest_estimations moves it to the real
+    // account after login. A failure here must not lose the estimate the model
+    // already produced, so it is logged and the response still returns.
+    let estimationId: string | null = null;
+    // A guest's row is owned by the anonymous session, which login replaces.
+    // The token is the proof of ownership claim_guest_estimations checks, so
+    // the client can hand the estimate (and its job link) to the real account.
+    const claimToken = isAnon ? crypto.randomUUID() : null;
+    try {
+      const assessment = (finalCostEstimation as any)?.assessment ?? {};
+      const panelsRaw = Array.isArray(assessment.damaged_panels_detail)
+        ? assessment.damaged_panels_detail
+        : [];
+      const total = Number(
+        (finalCostEstimation as any)?.financial_estimation?.calculated_base_cost ?? 0,
+      );
+      const { data: saved, error: saveError } = await supabaseAdmin
+        .from("estimations")
+        .insert({
+          user_id: user.id,
+          claim_token: claimToken,
+          status: "success",
+          model: usedModel || null,
+          panels: panelsRaw,
+          total: Number.isFinite(total) ? Math.round(total) : 0,
+          raw: finalCostEstimation,
+          photo_keys: extractPhotoKeys(photoUrls),
+        })
+        .select("id")
+        .single();
+      if (saveError) {
+        console.error("[vision-estimation] estimation save failed:", saveError.message);
+      } else {
+        estimationId = saved?.id ?? null;
+      }
+    } catch (saveErr: any) {
+      console.error("[vision-estimation] estimation save failed:", saveErr?.message);
+    }
+
     return new Response(JSON.stringify({
         success: true,
         estimation: estimationResult,
         structuredData: finalCostEstimation,
         usedModel: usedModel,
         engineId: usedEngineId,
+        estimationId: estimationId,
+        claimToken: claimToken,
     }), {
       headers: { ...corsHeaders, "Content-Type": "application/json" },
       status: 200,
